@@ -1,0 +1,76 @@
+{
+    "$schema": "https://json-schema.org/draft/2019-09/schema",
+    "type": "array",
+    "items": {
+        "type": "object",
+        "title": "Device Entry",
+        "description": "A single device record containing its physical location and provisioning credentials.",
+        "properties": {
+            "location": {
+                "type": "string",
+                "title": "Device Location",
+                "description": "The physical room, zone, or site name where the device is installed."
+            },
+            "eui48": {
+                "type": "string",
+                "title": "EUI-48 MAC Address",
+                "description": "The 48-bit hardware MAC address in colon-separated hexadecimal format (e.g., 4C:C2:06:30:C2:C4).",
+                "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"
+            },
+            "pin": {
+                "type": "string",
+                "title": "Device PIN",
+                "description": "The 6-digit provisioning PIN for the device.",
+                "pattern": "^\\d{6}$"
+            },
+            "qr": {
+                "type": "string",
+                "title": "Device QR Code",
+                "description": "The raw scanned QR string containing EUI-64, install code, device ID, EUI-48, PIN, manufacturer, and family codes.",
+                "pattern": "^Z:[^$]+\\$I:[^$]+\\$D:[^%]+%B:[^$]+\\$P:\\d+%M:\\d+\\$F:\\d+$"
+            }
+        },
+        "required": [
+            "location"
+        ],
+        "dependentRequired": {
+            "eui48": [
+                "pin"
+            ]
+        },
+        "$comment": "Enforces mutual exclusivity: provide either 'qr' alone, or both 'eui48' and 'pin' together.",
+        "oneOf": [
+            {
+                "required": [
+                    "qr"
+                ],
+                "not": {
+                    "anyOf": [
+                        {
+                            "required": [
+                                "eui48"
+                            ]
+                        },
+                        {
+                            "required": [
+                                "pin"
+                            ]
+                        }
+                    ]
+                }
+            },
+            {
+                "required": [
+                    "eui48",
+                    "pin"
+                ],
+                "not": {
+                    "required": [
+                        "qr"
+                    ]
+                }
+            }
+        ],
+        "additionalProperties": true
+    }
+}

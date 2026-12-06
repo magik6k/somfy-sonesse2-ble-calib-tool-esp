@@ -43,6 +43,43 @@ Separate several commands with `;` (quote them so the shell doesn't treat `;` it
 Leave the prompt with `quit` or Ctrl-D. Ctrl-C at the prompt clears the line, and Ctrl-C
 during a command (e.g. a long scan) cancels it.
 
+### Picking a motor from a register
+
+If you keep a motor register (a JSON list like `motors/motors.json`, one entry per motor
+with its `location` and the text of the label's QR code in `qr`), the tool reads the BLE
+MAC (`B:` field) and PIN (`P:` field) from the QR data, so you don't have to type them.
+
+Instead of the QR text you can give `eui48` (BLE MAC) or `eui64` (Zigbee address) plus
+`pin`; these override the QR if both are present:
+
+```json
+[
+  {"location": "Bed 3", "qr": "Z:4CC206FFFEAABBCC$I:...$D:202%B:4CC206AABBCC$P:123456%M:1220$F:0036"},
+  {"location": "Lounge", "eui48": "4C:C2:06:AA:BB:CD", "pin": "123456"},
+  {"location": "Study", "eui64": "4CC206FFFEAABBCE", "pin": "123456"}
+]
+```
+
+The register is loaded from `--motors FILE` (`-m`), else `$SOMFY_BLE_MOTORS`, else
+`motors.json` or `motors/motors.json` in the current directory. Starting `somfy-ble`
+with no target or command then shows a numbered menu; pick a motor to connect and
+authenticate, or press Enter to skip. At the prompt, `motors` lists them again and
+`motors <#|location>` connects to one:
+
+```bash
+somfy-ble                          # menu of motors, then the prompt
+somfy-ble -m ~/motors.json 'motors bed 3; identify'
+```
+
+To add a motor (or update the location/PIN of one already listed under the same MAC),
+use `save`. It asks for the location if you don't give one, and creates `motors.json` in
+the current directory if no motors file exists yet:
+
+```bash
+somfy-ble -t 4CC20630C2C4 -p 650054 save              # prompts: Location:
+somfy-ble -t 4CC20630C2C4 -p 650054 save Master bedroom
+```
+
 `-t` accepts the BLE MAC from the label, the Zigbee EUI64 (`4CC206FFFEAABBCC`, as shown
 in zigbee2mqtt), or a scan address. Use `--adapter hci1` to pick a Bluetooth adapter on
 Linux. `somfy-ble --help` lists everything.
@@ -75,6 +112,10 @@ prefix key -- press Ctrl-A then A to send it to the CLI.)
 ### Setup Commands
 
 ```
+motors [#|location]     List motors from the register, or connect + auth to one
+                        (native only; see "Picking a motor from a register")
+save [location]         Save target + PIN to the motors file (native only;
+                        asks for the location if not given)
 scan [secs] [all]       Scan for nearby motors (native: 10 s, Somfy motors only
                         unless 'all'; ESP32: 5 s, all devices)
 target <mac|#>          Set target by MAC address or scan result number
@@ -501,6 +542,7 @@ The command set is the same. Native-only extras:
 | `connect [target]` | optional target; auto-picks the only motor from the last scan; waits up to 30 s for the motor to advertise | needs `target` first |
 | `config dump` | real hex dump, optional save to file | prints the manual commands |
 | `config set` confirmation | `yes-config-write` must be the next command | any time later |
+| Motor register | `--motors FILE`, `motors` and `save` commands | -- |
 | Non-interactive use | `somfy-ble -t MAC -p PIN 'cmd; cmd'` | -- |
 | History | persistent across sessions | last 16 commands, until reset |
 

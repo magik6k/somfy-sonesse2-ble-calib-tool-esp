@@ -27,3 +27,5 @@ dist/
 Thumbs.db
 *.egg-info/
 __pycache__/
+motors
+motors.json

@@ -15,6 +15,7 @@ from typing import Awaitable, Optional, TypeVar
 from bleak.exc import BleakError
 
 from . import __version__
+from . import motors as MR
 from . import cbor as C
 from . import protocol as P
 from .ble import (IS_MACOS, BluetoothUnavailable, CharNotFound, Motor, NotConnected, ScanEntry,
@@ -79,9 +80,11 @@ HELP = """
 │ Confidence: ★★★=tested ★★=RE'd by mrmelair ★=guessed ?=unknown
 │
 │ SETUP
+│   motors [#|name]     List motors from the register / connect to one
 │   scan [secs] [all]   Scan for motors, default 10s (all: every device)
 │   target <mac|#>      Set target by label MAC, scan #, or address
 │   pin <code>          Set PIN code (from motor label)
+│   save [location]     Save target + PIN to the motors file
 │   connect [target]    Connect to target motor           ★★★
 │   disconnect          Disconnect from motor
 │   auth                Authenticate with PIN             ★★★
@@ -188,6 +191,8 @@ class App:
         self.pending: Optional[str] = None     # danger-zone confirmation token
         self.pending_cfg: Optional[tuple[str, bytes]] = None
         self.at_prompt = False
+        self.motors: list[MR.MotorEntry] = []
+        self.motors_path: Optional[str] = None
 
     def _on_lost(self) -> None:
         self.authenticated = False
@@ -235,6 +240,57 @@ class App:
             e = self.motor.entry
             lines.append(f"Device:        {e.name or '(unnamed)'} {e.mac or e.device.address}")
         box("Status", lines, 44)
+
+    def print_motors(self) -> None:
+        rows = []
+        for i, b in enumerate(self.motors, 1):
+            mac = b.mac if b.usable else "(no MAC/PIN)"
+            rows.append(f"{i:3d}  {b.location[:28]:<28} {mac}")
+        box("Motors", rows or ["(none)"], 62)
+
+    async def cmd_motors(self, arg: str) -> None:
+        if not self.motors:
+            msg = f"No motors file loaded. Start with --motors FILE (or set ${MR.ENV_VAR})."
+            if arg:
+                raise CommandError(msg)
+            info(msg)
+            return
+        if not arg:
+            self.print_motors()
+            print("  Use 'motors <#>' or 'motors <location>' to connect.")
+            return
+        motor = MR.find(self.motors, arg)
+        if motor is None:
+            raise CommandError(f"No motor '{arg}'. Use 'motors' to list them.")
+        if not motor.usable:
+            raise CommandError(f"{motor.location} has no MAC/PIN (QR, or EUI + pin) in the register.")
+        info(f"Motor: {motor.location}")
+        await self.cmd_target(motor.mac)
+        await self.cmd_pin(motor.pin)
+        await self.cmd_connect("")
+        await self.cmd_auth("")
+
+    def save_default_location(self) -> str:
+        mac = P.normalize_mac(self.target)
+        existing = MR.find_by_mac(self.motors, mac) if mac else None
+        return existing.location if existing else ""
+
+    async def cmd_save(self, arg: str) -> None:
+        mac = P.normalize_mac(self.target)
+        if not mac:
+            raise CommandError("Set the motor MAC first: 'target <mac|eui64>' (macOS device IDs can't be saved).")
+        if not self.pin:
+            raise CommandError("Set the PIN first: 'pin <code>'.")
+        if not arg:
+            raise CommandError("Usage: save <location>")
+        path = MR.save_path(self.motors_path)
+        try:
+            updated = MR.save_motor(path, arg, mac, self.pin)
+            self.motors = MR.load_motors(path)
+        except (OSError, ValueError) as e:
+            raise CommandError(f"Could not save to {path}: {e}") from None
+        self.motors_path = path
+        ok(f"{'Updated' if updated else 'Saved'} {arg} ({mac}) in {path}")
 
     async def cmd_scan(self, arg: str) -> None:
         secs = SCAN_SECONDS
@@ -717,6 +773,8 @@ App.COMMANDS = {
     "help": App.cmd_help, "?": App.cmd_help,
     "status": App.cmd_status,
     "scan": App.cmd_scan,
+    "motors": App.cmd_motors,
+    "save": App.cmd_save,
     "target": App.cmd_target,
     "pin": App.cmd_pin,
     "connect": App.cmd_connect,
@@ -781,9 +839,24 @@ class Runner:
         self.thread.join(timeout=5)
 
 
+def ask_save_location(app: App, line: str) -> str:
+    """A bare 'save' asks for the location here, on the main thread."""
+    if line.strip().lower() != "save" or not P.normalize_mac(app.target) or not app.pin:
+        return line
+    default = app.save_default_location()
+    try:
+        name = input(f"  Location{f' [{default}]' if default else ''}: ").strip()
+    except EOFError:
+        print()
+        name = ""
+    name = name or default
+    return f"save {name}" if name else line
+
+
 def run_command(runner: Runner, app: App, line: str) -> bool:
     """Execute one command line; returns False if it failed."""
     try:
+        line = ask_save_location(app, line)
         runner.run(app.execute(line))
         return True
     except CommandError as e:
@@ -860,7 +933,7 @@ def repl(runner: Runner, app: App) -> int:
 
 
 # Commands that don't need a BLE connection.
-_OFFLINE_COMMANDS = {"scan", "help", "?", "wizard", "status", "target", "pin", "calibration"}
+_OFFLINE_COMMANDS = {"save", "scan", "help", "?", "wizard", "status", "target", "pin", "calibration"}
 
 
 def _needs_link(line: str) -> bool:
@@ -869,13 +942,16 @@ def _needs_link(line: str) -> bool:
         return False
     if w[:2] == ["config", "list"] or w[:2] == ["config", "set"]:
         return False
+    if w == ["motors"]:
+        return False
     return True
 
 
 def should_auto_connect(commands: list[str], interactive: bool) -> bool:
     """With --target: connect (and auth) up front unless the user drives that
     themselves or nothing they asked for needs a connection."""
-    if any(c.lower().split()[:1] == ["connect"] for c in commands):
+    if any(c.lower().split()[:1] == ["connect"] or (len(c.split()) > 1 and c.lower().split()[0] == "motors")
+           for c in commands):
         return False
     if not commands:
         return interactive
@@ -902,6 +978,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("-p", "--pin", help="PIN from the motor label")
     ap.add_argument("-i", "--interactive", action="store_true",
                     help="stay in the interactive prompt after running COMMANDs / connecting")
+    ap.add_argument("-m", "--motors", metavar="FILE",
+                    help="motor register JSON (location + label QR, or EUI + pin, per motor) for the "
+                         f"'motors' menu; default ${MR.ENV_VAR}, else motors.json or "
+                         "motors/motors.json in the current directory")
     ap.add_argument("--adapter", help="Bluetooth adapter to use (Linux only, e.g. hci1)")
     ap.add_argument("--version", action="version", version=f"somfy-ble {__version__}")
     args = ap.parse_args(argv)
@@ -915,6 +995,36 @@ def split_commands(words: list[str]) -> list[str]:
     return [c.strip() for c in " ".join(words).split(";") if c.strip()]
 
 
+def load_motors(app: App, path: Optional[str]) -> None:
+    path = path or MR.default_path()
+    app.motors_path = path
+    if not path:
+        return
+    try:
+        app.motors = MR.load_motors(path)
+    except (OSError, ValueError) as e:
+        warn(f"Could not load motors from {path}: {e}")
+
+
+def choose_motor(app: App) -> Optional[str]:
+    """Startup menu: returns a 'motors <#>' command, or None to skip."""
+    if not any(b.usable for b in app.motors):
+        return None
+    app.print_motors()
+    while True:
+        try:
+            choice = input("  Connect to motor # (Enter to skip): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not choice:
+            return None
+        motor = MR.find(app.motors, choice)
+        if motor and motor.usable:
+            return f"motors {app.motors.index(motor) + 1}"
+        err("Pick one of the numbered motors with a MAC and PIN.")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -924,6 +1034,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = parse_args(argv)
     app = App(adapter=args.adapter)
+    load_motors(app, args.motors)
     runner = Runner()
     interactive = args.interactive or not args.commands
     failed = False
@@ -939,6 +1050,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             setup.append("connect")
             if args.pin:
                 setup.append("auth")
+        if interactive and not args.target and not args.commands:
+            picked = choose_motor(app)
+            if picked:
+                setup.append(picked)
         for line in setup + list(args.commands):
             if interactive or len(setup) + len(args.commands) > 1:
                 print(f"{PROMPT}{line}")

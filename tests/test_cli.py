@@ -167,6 +167,108 @@ class CLITests(unittest.TestCase):
         self.assertIn("Channel:     11", out)
 
 
+    def test_motors_without_file_does_not_fail(self):
+        ok, out = self.run_cmd("motors")
+        self.assertTrue(ok, out)
+        self.assertIn("No motors file loaded", out)
+        ok, _ = self.run_cmd("motors 1")
+        self.assertFalse(ok)
+
+    def test_motors_connects_with_qr_mac_and_pin(self):
+        from somfy_ble import motors as MR
+        self.app.motors = [
+            MR.MotorEntry("Bed 2"),
+            MR.MotorEntry("Bed 3", mac="4C:C2:06:30:C2:D1", pin="615680"),
+        ]
+        connected = []
+
+        async def fake_connect(arg):
+            connected.append(self.app.target)
+        self.app.cmd_connect = fake_connect
+
+        ok, out = self.run_cmd("motors")
+        self.assertTrue(ok)
+        self.assertIn("(no MAC/PIN)", out)
+        ok, _ = self.run_cmd("motors 1")
+        self.assertFalse(ok)
+        ok, out = self.run_cmd("motors bed 3")
+        self.assertTrue(ok, out)
+        self.assertEqual(connected, ["4C:C2:06:30:C2:D1"])
+        self.assertEqual(self.app.pin, "615680")
+        self.assertEqual(self.motor.writes, [("0000000b", (615680).to_bytes(3, "little").hex())])
+
+
+    def test_save_adds_then_updates(self):
+        import json, os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "motors.json")
+            with open(path, "w") as f:
+                json.dump([{"location": "Bed 3", "motor": "Sonesse",
+                            "qr": "Z:4CC206FFFE30C2D1$I:AA$D:202%B:4CC20630C2D1$P:615680%M:1220$F:0036"}], f)
+            self.app.motors_path = path
+            ok, _ = self.run_cmd("save Lounge")
+            self.assertFalse(ok)                       # no target/PIN yet
+            self.run_cmd("target 4CC206FFFE30C2C4")
+            self.run_cmd("pin 650054")
+            ok, out = self.run_cmd("save Master bedroom")
+            self.assertTrue(ok, out)
+            self.run_cmd("target 4CC20630C2D1")
+            self.assertEqual(self.app.save_default_location(), "Bed 3")
+            ok, out = self.run_cmd("save Bedroom 3")
+            self.assertTrue(ok, out)
+            self.assertIn("Updated", out)
+            with open(path) as f:
+                data = json.load(f)
+        self.assertEqual(data, [
+            {"location": "Bedroom 3", "motor": "Sonesse", "pin": "650054",
+             "qr": "Z:4CC206FFFE30C2D1$I:AA$D:202%B:4CC20630C2D1$P:615680%M:1220$F:0036"},
+            {"location": "Master bedroom", "eui48": "4C:C2:06:30:C2:C4", "pin": "650054"},
+        ])
+        self.assertEqual([m.location for m in self.app.motors], ["Bedroom 3", "Master bedroom"])
+
+    def test_bare_save_asks_for_location(self):
+        from unittest import mock
+        self.app.target, self.app.pin = "4C:C2:06:30:C2:C4", "650054"
+        with mock.patch("builtins.input", return_value="Lounge"):
+            self.assertEqual(cli.ask_save_location(self.app, "save"), "save Lounge")
+        self.assertEqual(cli.ask_save_location(self.app, "save Hall"), "save Hall")
+
+
+class MotorRegisterTests(unittest.TestCase):
+    def test_parse_qr(self):
+        from somfy_ble import motors as MR
+        qr = "Z:4CC206FFFE30C2D1$I:DFAC5F00025415E67BDD1768891337C7C027$D:202%B:4CC20630C2D1$P:615680%M:1220$F:0036"
+        self.assertEqual(MR.parse_qr(qr)["eui48"], "4CC20630C2D1")
+        self.assertEqual(MR.parse_qr(qr)["pin"], "615680")
+        self.assertEqual(MR.parse_qr(""), {})
+
+    def test_load_and_find(self):
+        import json, os, tempfile
+        from somfy_ble import motors as MR
+        data = [
+            {"location": "Bed 2", "qr": ""},
+            {"location": "Bed 3", "qr": "Z:4CC206FFFE30C2D1$I:AA$D:202%B:4CC20630C2D1$P:615680%M:1220$F:0036"},
+            {"location": "Bed 30", "qr": ""},
+            {"location": "Lounge", "eui48": "4c:c2:06:aa:bb:cc", "pin": 123456},
+            {"location": "Study", "eui64": "4CC206FFFEAABBCD", "pin": "654321"},
+            {"location": "Hall", "eui64": "4CC206FFFEAABBCE"},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "motors.json")
+            with open(path, "w") as f:
+                json.dump(data, f)
+            motors = MR.load_motors(path)
+        self.assertFalse(motors[0].usable)
+        self.assertEqual((motors[1].mac, motors[1].pin), ("4C:C2:06:30:C2:D1", "615680"))
+        self.assertEqual((motors[3].mac, motors[3].pin), ("4C:C2:06:AA:BB:CC", "123456"))
+        self.assertEqual((motors[4].mac, motors[4].pin), ("4C:C2:06:AA:BB:CD", "654321"))
+        self.assertFalse(motors[5].usable)                   # EUI but no PIN
+        self.assertIs(MR.find(motors, "2"), motors[1])
+        self.assertIs(MR.find(motors, "bed 3"), motors[1])   # exact beats prefix
+        self.assertIsNone(MR.find(motors, "bed"))            # ambiguous
+        self.assertIsNone(MR.find(motors, "9"))
+
+
 class ArgTests(unittest.TestCase):
     def test_split_commands(self):
         self.assertEqual(cli.split_commands(["config", "read", "motor"]), ["config read motor"])
@@ -189,6 +291,9 @@ class AutoConnectTests(unittest.TestCase):
         self.assertFalse(f(["scan"], interactive=False))
         self.assertFalse(f(["config list"], interactive=False))
         self.assertFalse(f(["connect", "info"], interactive=False))
+        self.assertFalse(f(["motors 2", "info"], interactive=False))
+        self.assertFalse(f(["motors"], interactive=False))
+        self.assertFalse(f(["save"], interactive=False))
 
 
 if __name__ == "__main__":
